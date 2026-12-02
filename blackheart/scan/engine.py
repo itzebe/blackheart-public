@@ -1,0 +1,403 @@
+"""The universal scanner: detect languages, apply packs, report coverage.
+
+This is deliberately dependency-free. It does not replace the deep engines
+(`ingest`, `interrogate`, `dataflow`, `symbolic`, Slither, ...); it is the
+breadth layer that makes sure every production language is at least opened and
+every high-signal shape is surfaced as a lead.
+
+The gate is fail-closed: a language carrying production code with no rule pack
+is ``UNSUPPORTED`` and the report is ``BLOCKED``. An operator may pass
+``--allow-unscanned LANG`` to record an explicit, partial exception -- never a
+coverage claim.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Iterable, Iterator
+
+from ..ingest.flags import CandidateFlag
+from .model import (
+    ALLOWED,
+    GENERIC,
+    SCANNED,
+    UNSUPPORTED,
+    LanguageCoverage,
+    ScanReport,
+    SuppressedLead,
+)
+from .packs import RULES, SUPPORTED_LANGUAGES
+from .triage import triage_flag
+
+#: Extension -> canonical language name. A file with no entry is ignored.
+EXTENSIONS: dict[str, str] = {
+    ".sol": "Solidity",
+    ".vy": "Vyper", ".vyi": "Vyper", ".vyper": "Vyper",
+    ".rs": "Rust/Substrate",
+    ".py": "Python",
+    ".go": "Go",
+    ".c": "C/C++", ".h": "C/C++", ".cc": "C/C++", ".cpp": "C/C++",
+    ".cxx": "C/C++", ".hpp": "C/C++", ".hxx": "C/C++",
+    ".move": "Move",
+    ".cairo": "Cairo",
+    ".fc": "TON FunC/Tact", ".func": "TON FunC/Tact",
+    ".tact": "TON FunC/Tact", ".tolk": "TON FunC/Tact",
+    ".js": "JavaScript/TypeScript", ".jsx": "JavaScript/TypeScript",
+    ".mjs": "JavaScript/TypeScript", ".cjs": "JavaScript/TypeScript",
+    ".ts": "JavaScript/TypeScript", ".tsx": "JavaScript/TypeScript",
+    ".java": "Java",
+    ".php": "PHP",
+    ".rb": "Ruby",
+    ".cs": "C#",
+    # Detected but without a pack yet: the scan reports them as UNSUPPORTED
+    # rather than pretending they were read.
+    ".kt": "Kotlin", ".kts": "Kotlin",
+    ".swift": "Swift",
+    ".scala": "Scala",
+    ".dart": "Dart",
+    ".ex": "Elixir", ".exs": "Elixir",
+    ".pl": "Perl", ".pm": "Perl",
+    ".lua": "Lua",
+    ".zig": "Zig",
+    ".m": "Objective-C", ".mm": "Objective-C",
+}
+
+#: Dependency, build and VCS directories are not target source.
+EXCLUDE_DIRS: frozenset[str] = frozenset({
+    ".git", ".hg", ".svn", "node_modules", "vendor", "third_party", "lib",
+    "target", "dist", "build", "out", "artifacts", "cache", "bin", "obj",
+    "__pycache__", ".venv", "venv", "env", ".mypy_cache", ".pytest_cache",
+    "coverage", ".next", ".nuxt", ".gradle", ".idea", "Pods", "Carthage",
+    ".terraform", ".tox", ".nox",
+})
+
+#: Non-production roles. A test fixture or a doc example is not the protocol.
+SKIP_ROLES: frozenset[str] = frozenset({
+    "test", "tests", "__tests__", "spec", "specs",
+    "doc", "docs", "documentation",
+    "example", "examples", "sample", "samples",
+    "generated", "gen", "autogen",
+})
+
+#: Files above this size are skipped (generated bundles, vendored blobs).
+MAX_FILE_BYTES = 2 * 1024 * 1024
+
+#: Extensions that are text but not a source language: the generic pack (secrets,
+#: debug flags) still runs on them, because a live key in `.env` is a finding.
+TEXT_EXTENSIONS: frozenset[str] = frozenset({
+    ".txt", ".md", ".markdown", ".rst", ".json", ".json5", ".yaml", ".yml",
+    ".toml", ".ini", ".cfg", ".conf", ".env", ".properties", ".xml",
+    ".sh", ".bash", ".zsh", ".fish", ".ps1", ".bat", ".cmd",
+    ".sql", ".graphql", ".proto", ".tf", ".tfvars", ".hcl",
+    ".gradle", ".cmake", ".html", ".htm", ".css", ".scss", ".sass",
+    ".less", ".vue", ".svelte",
+})
+
+#: Extensionless files that are text and worth the generic pack.
+TEXT_FILENAMES: frozenset[str] = frozenset({
+    "Dockerfile", "Makefile", "Rakefile", "Gemfile", "Procfile",
+    ".env", ".env.local", ".env.production", ".env.development",
+    "docker-compose.yml", "docker-compose.yaml",
+})
+
+
+def _walk(root: Path) -> Iterator[tuple[Path, list[str]]]:
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in EXCLUDE_DIRS and d.casefold() not in SKIP_ROLES
+        ]
+        yield Path(dirpath), filenames
+
+
+#: Extension -> a language with no in-engine pack. Detected so the ledger can
+#: BLOCK instead of staying silent; never scanned.
+DETECT_ONLY_EXTENSIONS: dict[str, str] = {
+    ".hs": "Haskell", ".lhs": "Haskell",
+    ".ml": "OCaml", ".mli": "OCaml",
+    ".fs": "F#", ".fsi": "F#", ".fsx": "F#",
+    ".vb": "Visual Basic",
+    ".cr": "Crystal",
+    ".nim": "Nim",
+    ".jl": "Julia",
+    ".r": "R",
+}
+
+
+def detect_languages(root: str | os.PathLike[str]) -> dict[str, int]:
+    """Count source files by canonical language, pruning noise directories."""
+    root = Path(root).expanduser()
+    counts: dict[str, int] = {}
+    if not root.is_dir():
+        return counts
+    for dirpath, filenames in _walk(root):
+        for name in filenames:
+            suffix = Path(name).suffix.lower()
+            language = EXTENSIONS.get(suffix) or DETECT_ONLY_EXTENSIONS.get(suffix)
+            if language:
+                counts[language] = counts.get(language, 0) + 1
+    return dict(sorted(counts.items()))
+
+
+def iter_files(root: str | os.PathLike[str], language: str) -> Iterator[Path]:
+    root = Path(root).expanduser()
+    for dirpath, filenames in _walk(root):
+        for name in filenames:
+            if EXTENSIONS.get(Path(name).suffix.lower()) == language:
+                yield dirpath / name
+
+
+def is_text_file(path: Path) -> bool:
+    return path.suffix.lower() in TEXT_EXTENSIONS or path.name in TEXT_FILENAMES
+
+
+def iter_text_files(root: str | os.PathLike[str]) -> Iterator[Path]:
+    """Every text file (source or not) the generic pack should see."""
+    root = Path(root).expanduser()
+    for dirpath, filenames in _walk(root):
+        for name in filenames:
+            path = dirpath / name
+            if is_text_file(path):
+                yield path
+
+
+def _read(path: Path) -> str:
+    try:
+        if path.stat().st_size > MAX_FILE_BYTES:
+            return ""
+        return path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+
+
+def _line_bounds(text: str, start: int, end: int) -> tuple[int, int, int]:
+    line_no = text.count("\n", 0, start) + 1
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    if line_end == -1:
+        line_end = len(text)
+    return line_no, line_start, line_end
+
+
+def _context(text: str, line_start: int, line_end: int, guard_lines: int) -> str:
+    """The matched line plus ``guard_lines`` lines before and after it."""
+    ctx_start = line_start
+    for _ in range(guard_lines):
+        if ctx_start == 0:
+            break
+        prev = text.rfind("\n", 0, ctx_start - 1)
+        ctx_start = 0 if prev == -1 else prev + 1
+    ctx_end = line_end
+    for _ in range(guard_lines):
+        if ctx_end >= len(text):
+            break
+        nxt = text.find("\n", ctx_end + 1)
+        ctx_end = len(text) if nxt == -1 else nxt
+    return text[ctx_start:ctx_end]
+
+
+#: Full-line comment markers, per language. Only a line whose first
+#: non-whitespace characters are the marker is stripped, which keeps a `*ptr`
+#: dereference safe.
+_COMMENT_PREFIXES: dict[str, tuple[str, ...]] = {
+    "Solidity": ("//", "/*"),
+    "Vyper": ("#",),
+    "Move": ("//", "/*"),
+    "Cairo": ("//", "/*"),
+    "JavaScript/TypeScript": ("//", "/*"),
+    "Python": ("#",),
+    "C/C++": ("//", "/*"),
+    "Java": ("//", "/*"),
+    "PHP": ("//", "#", "/*"),
+    "Ruby": ("#", "=begin", "=end"),
+    "C#": ("//", "/*"),
+    "Go": ("//", "/*"),
+    "Rust/Substrate": ("//", "/*"),
+    "TON FunC/Tact": ("//",),
+    "Kotlin": ("//", "/*"),
+    "Swift": ("//", "/*"),
+    "Scala": ("//", "/*"),
+    "Dart": ("//", "/*"),
+    "Elixir": ("#",),
+    "Perl": ("#",),
+    "Lua": ("--",),
+    "Zig": ("//",),
+    "Objective-C": ("//", "/*"),
+}
+
+
+def _strip_full_line_comments(text: str, language: str) -> str:
+    """Blank full-line comments while preserving the line count."""
+    prefixes = _COMMENT_PREFIXES.get(language)
+    if not prefixes:
+        return text
+    lines = []
+    for line in text.splitlines(keepends=True):
+        if line.lstrip().startswith(prefixes):
+            lines.append("\n" if line.endswith("\n") else "")
+        else:
+            lines.append(line)
+    return "".join(lines)
+
+
+def _scan_with_rules(
+    text: str, path: str | os.PathLike[str], rules: tuple
+) -> tuple[list[CandidateFlag], list[SuppressedLead]]:
+    """Apply one rule set to one file: the leads, plus the leads a guard dropped."""
+    flags: list[CandidateFlag] = []
+    suppressed: list[SuppressedLead] = []
+    name = Path(path).stem
+    for rule in rules:
+        for match in re.finditer(rule.pattern, text, re.M):
+            line_no, line_start, line_end = _line_bounds(text, match.start(), match.end())
+            evidence = " ".join(text[line_start:line_end].split())[:240]
+            if rule.guard:
+                context = _context(text, line_start, line_end, rule.guard_lines)
+                if re.search(rule.guard, context, re.M | re.I):
+                    suppressed.append(
+                        SuppressedLead(
+                            rule=rule.name,
+                            category=rule.category,
+                            path=str(path),
+                            line=line_no,
+                            guard=rule.guard,
+                            evidence=evidence,
+                        )
+                    )
+                    continue
+            flags.append(
+                CandidateFlag(
+                    rule=rule.name,
+                    category=rule.category,
+                    severity_hint=rule.severity,
+                    contract=name,
+                    function="",
+                    path=str(path),
+                    line=line_no,
+                    evidence=evidence,
+                    rationale=rule.rationale,
+                    question=rule.question,
+                )
+            )
+    return flags, suppressed
+
+
+def scan_text_with_suppressed(
+    text: str, path: str | os.PathLike[str], language: str
+) -> tuple[list[CandidateFlag], list[SuppressedLead]]:
+    """Like :func:`scan_text`, but also return the leads a guard suppressed.
+
+    Full-line comments are stripped for the language pack so a documented
+    ``// tx.origin`` example is not a lead. The generic pack still sees the raw
+    text, because a key in a comment is still a leak.
+    """
+    if language == GENERIC:
+        return _scan_with_rules(text, path, RULES[GENERIC])
+    stripped = _strip_full_line_comments(text, language)
+    lang_flags, lang_suppressed = _scan_with_rules(
+        stripped, path, RULES.get(language, ())
+    )
+    gen_flags, gen_suppressed = _scan_with_rules(text, path, RULES[GENERIC])
+    return lang_flags + gen_flags, lang_suppressed + gen_suppressed
+
+
+def scan_text(text: str, path: str | os.PathLike[str], language: str) -> list[CandidateFlag]:
+    """Apply the language pack + generic pack to one file's text."""
+    return scan_text_with_suppressed(text, path, language)[0]
+
+
+def scan_tree(
+    root: str | os.PathLike[str],
+    *,
+    languages: Iterable[str] | None = None,
+    allow_unscanned: Iterable[str] = (),
+) -> ScanReport:
+    """Scan a tree, returning the coverage ledger and the leads."""
+    root_path = Path(root).expanduser()
+    wanted = {language for language in languages} if languages else None
+    allowed = {value.casefold() for value in allow_unscanned}
+    detected = detect_languages(root_path)
+
+    coverage: list[LanguageCoverage] = []
+    flags: list[CandidateFlag] = []
+    suppressed: list[SuppressedLead] = []
+    scanned: list[str] = []
+    scanned_files: set[str] = set()
+    text_by_path: dict[str, str] = {}
+
+    for language, count in detected.items():
+        if wanted is not None and language not in wanted:
+            continue
+        if language not in SUPPORTED_LANGUAGES:
+            status = ALLOWED if language.casefold() in allowed else UNSUPPORTED
+            reason = (
+                "explicitly allowed unscanned (partial coverage, not a clean result)"
+                if status == ALLOWED
+                else "no in-engine rule pack for this language"
+            )
+            coverage.append(
+                LanguageCoverage(language, count, status, "", reason)
+            )
+            continue
+        for path in iter_files(root_path, language):
+            scanned_files.add(str(path))
+            text = _read(path)
+            text_by_path[str(path)] = text
+            found, dropped = scan_text_with_suppressed(text, path, language)
+            flags.extend(found)
+            suppressed.extend(dropped)
+        coverage.append(LanguageCoverage(language, count, SCANNED, language))
+        scanned.append(language)
+
+    # The generic pack also runs on text that is not a source language, so a live
+    # key in .env or a YAML config is not missed. A `--language` filter keeps the
+    # scan scoped to that language's files.
+    if wanted is None:
+        for path in iter_text_files(root_path):
+            if str(path) in scanned_files:
+                continue
+            text = _read(path)
+            text_by_path[str(path)] = text
+            found, dropped = scan_text_with_suppressed(text, path, GENERIC)
+            flags.extend(found)
+            suppressed.extend(dropped)
+
+    seen: set[tuple[str, str, int]] = set()
+    unique: list[CandidateFlag] = []
+    for flag in flags:
+        key = (flag.rule, flag.path, flag.line)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(flag)
+
+    unique.sort(key=lambda f: (f.path, f.line, f.rule))
+
+    seen_suppressed: set[tuple[str, str, int]] = set()
+    unique_suppressed: list[SuppressedLead] = []
+    for lead in suppressed:
+        key = (lead.rule, lead.path, lead.line)
+        if key in seen_suppressed:
+            continue
+        seen_suppressed.add(key)
+        unique_suppressed.append(lead)
+    unique_suppressed.sort(key=lambda s: (s.path, s.line, s.rule))
+
+    triage = tuple(
+        triage_flag(
+            flag,
+            text_by_path.get(flag.path, ""),
+            EXTENSIONS.get(Path(flag.path).suffix.lower(), ""),
+        )
+        for flag in unique
+    )
+    return ScanReport(
+        root=str(root_path),
+        coverage=tuple(coverage),
+        flags=tuple(unique),
+        scanned_languages=tuple(sorted(scanned)),
+        suppressed=tuple(unique_suppressed),
+        triage=triage,
+    )
