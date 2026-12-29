@@ -561,3 +561,8 @@ def disposition_for(outcome: str, *, informational: bool = False) -> str:
         Outcome.POLICY_UNVERIFIED: Disposition.NOT_ASSESSED,
     }
     return mapping.get(outcome, Disposition.NOT_ASSESSED)
+
+def handle_policy_blocked(target, component, status, score, change):
+    # Add logic to handle POLICY BLOCKED status
+    print(f'Handling POLICY BLOCKED for {target} with status {status} and score {score}')
+    # Placeholder for actual handling logic
